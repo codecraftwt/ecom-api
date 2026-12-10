@@ -40,6 +40,65 @@ const checkoutSchema = z.object({
   couponCode: z.string().optional(),
 });
 
+const validateCouponSchema = z.object({
+  code: z.string().min(1),
+  orderSubtotal: z.number().min(0),
+});
+
+const addressPayloadSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1).max(40).default('Home'),
+  name: z.string().min(1).max(120),
+  phone: z.string().max(30).optional().default(''),
+  line1: z.string().min(2).max(200),
+  line2: z.string().max(200).optional().default(''),
+  city: z.string().min(1).max(80),
+  state: z.string().min(1).max(80),
+  postalCode: z.string().min(2).max(20),
+  country: z.string().min(2).max(80),
+  isDefault: z.boolean().default(false),
+});
+
+async function evaluateCoupon(rawCode: string, subtotal: number) {
+  const code = rawCode.trim().toUpperCase();
+  const coupon = await Coupon.findOne({ code });
+  if (!coupon || !coupon.isActive) {
+    throw ApiError.badRequest('Coupon is invalid or inactive');
+  }
+
+  const now = new Date();
+  if (coupon.startsAt && coupon.startsAt > now) {
+    throw ApiError.badRequest('Coupon is not active yet');
+  }
+  if (coupon.endsAt && coupon.endsAt < now) {
+    throw ApiError.badRequest('Coupon has expired');
+  }
+  if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+    throw ApiError.badRequest('Coupon usage limit reached');
+  }
+  if (subtotal < coupon.minOrderAmount) {
+    throw ApiError.badRequest(`Minimum order amount is ${coupon.minOrderAmount}`);
+  }
+
+  let discountAmount = 0;
+  if (coupon.type === 'percentage') {
+    discountAmount = (subtotal * coupon.value) / 100;
+    if (coupon.maxDiscountAmount !== undefined) {
+      discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
+    }
+  } else if (coupon.type === 'fixed') {
+    discountAmount = Math.min(subtotal, coupon.value);
+  }
+
+  return {
+    coupon,
+    code: coupon.code,
+    type: coupon.type,
+    discountAmount: Number(discountAmount.toFixed(2)),
+    freeShipping: coupon.type === 'free_shipping',
+  };
+}
+
 async function ensureCustomerProfile(userId: string, name: string, email: string) {
   const user = await User.findById(userId);
   if (user?.customerProfile) {
@@ -267,25 +326,10 @@ router.post(
     let discountTotal = 0;
 
     if (req.body.couponCode) {
-      const code = req.body.couponCode.trim().toUpperCase();
-      const coupon = await Coupon.findOne({ code, isActive: true });
-      if (!coupon) {
-        throw ApiError.badRequest('Invalid coupon code');
-      }
-      if (subtotal < coupon.minOrderAmount) {
-        throw ApiError.badRequest(`Minimum order for ${code} is ${coupon.minOrderAmount}`);
-      }
-      if (coupon.type === 'percentage') {
-        discountTotal = (subtotal * coupon.value) / 100;
-        if (coupon.maxDiscountAmount !== undefined) {
-          discountTotal = Math.min(discountTotal, coupon.maxDiscountAmount);
-        }
-      } else if (coupon.type === 'fixed') {
-        discountTotal = Math.min(subtotal, coupon.value);
-      }
-      discountTotal = Number(discountTotal.toFixed(2));
-      coupon.usedCount += 1;
-      await coupon.save();
+      const evaluated = await evaluateCoupon(req.body.couponCode, subtotal);
+      discountTotal = evaluated.discountAmount;
+      evaluated.coupon.usedCount += 1;
+      await evaluated.coupon.save();
     }
 
     const storeConfig = await StoreConfig.findOne();
@@ -367,6 +411,163 @@ router.get(
     );
     const orders = await Order.find({ customer: customer._id }).sort({ createdAt: -1 });
     res.json({ success: true, data: orders });
+  }),
+);
+
+router.post(
+  '/coupons/validate',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  validate({ body: validateCouponSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const evaluated = await evaluateCoupon(req.body.code, Number(req.body.orderSubtotal));
+    res.json({
+      success: true,
+      data: {
+        code: evaluated.code,
+        type: evaluated.type,
+        discountAmount: evaluated.discountAmount,
+        freeShipping: evaluated.freeShipping,
+      },
+    });
+  }),
+);
+
+router.get(
+  '/addresses',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    res.json({ success: true, data: customer.addresses });
+  }),
+);
+
+router.put(
+  '/addresses',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  validate({ body: addressPayloadSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const addr = req.body;
+    const idx = customer.addresses.findIndex((a) => a.id === addr.id);
+    if (idx >= 0) {
+      customer.addresses[idx] = addr;
+    } else {
+      customer.addresses.push(addr);
+    }
+
+    const defaultId = addr.isDefault
+      ? addr.id
+      : customer.addresses.find((a) => a.isDefault)?.id ?? customer.addresses[0]?.id;
+    customer.addresses = customer.addresses.map((a) => ({
+      ...a,
+      isDefault: a.id === defaultId,
+    }));
+
+    await customer.save();
+    res.json({ success: true, data: customer.addresses });
+  }),
+);
+
+router.patch(
+  '/addresses/:id/default',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const targetId = String(req.params.id);
+    customer.addresses = customer.addresses.map((a) => ({
+      ...a,
+      isDefault: a.id === targetId,
+    }));
+    await customer.save();
+    res.json({ success: true, data: customer.addresses });
+  }),
+);
+
+router.delete(
+  '/addresses/:id',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const targetId = String(req.params.id);
+    const remaining = customer.addresses.filter((a) => a.id !== targetId);
+    const defaultId = remaining.find((a) => a.isDefault)?.id ?? remaining[0]?.id;
+    customer.addresses = remaining.map((a) => ({
+      ...a,
+      isDefault: a.id === defaultId,
+    }));
+    await customer.save();
+    res.json({ success: true, data: customer.addresses });
+  }),
+);
+
+router.get(
+  '/wishlist',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const items = await Product.find({
+      _id: { $in: customer.wishlist },
+      status: 'active',
+    }).populate('categories', 'name slug');
+    res.json({ success: true, data: items });
+  }),
+);
+
+router.post(
+  '/wishlist/:productId',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const productId = String(req.params.productId);
+    const product = await Product.findOne({ _id: productId, status: 'active' });
+    if (!product) {
+      throw ApiError.notFound('Product not found');
+    }
+
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const exists = customer.wishlist.some((id) => id.toString() === productId);
+    if (exists) {
+      customer.wishlist = customer.wishlist.filter((id) => id.toString() !== productId);
+    } else {
+      customer.wishlist.unshift(product._id);
+    }
+    await customer.save();
+
+    const items = await Product.find({
+      _id: { $in: customer.wishlist },
+      status: 'active',
+    }).populate('categories', 'name slug');
+    res.json({ success: true, data: { saved: !exists, items } });
   }),
 );
 

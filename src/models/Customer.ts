@@ -1,7 +1,10 @@
-import mongoose, { Document, Schema } from 'mongoose';
+import mongoose, { Document, Schema, Types } from 'mongoose';
 
 export interface ICustomerAddress {
+  id: string;
   label: string;
+  name: string;
+  phone?: string;
   line1: string;
   line2?: string;
   city: string;
@@ -16,6 +19,7 @@ export interface ICustomer extends Document {
   email: string;
   phone?: string;
   addresses: ICustomerAddress[];
+  wishlist: Types.ObjectId[];
   tags: string[];
   notes?: string;
   isActive: boolean;
@@ -30,7 +34,10 @@ export interface ICustomer extends Document {
 
 const addressSchema = new Schema<ICustomerAddress>(
   {
+    id: { type: String, required: true },
     label: { type: String, default: 'Home', trim: true },
+    name: { type: String, default: '', trim: true },
+    phone: { type: String, trim: true },
     line1: { type: String, required: true, trim: true },
     line2: { type: String, trim: true },
     city: { type: String, required: true, trim: true },
@@ -48,6 +55,7 @@ const customerSchema = new Schema<ICustomer>(
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     phone: { type: String, trim: true },
     addresses: { type: [addressSchema], default: [] },
+    wishlist: [{ type: Schema.Types.ObjectId, ref: 'Product' }],
     tags: { type: [String], default: [] },
     notes: { type: String, trim: true },
     isActive: { type: Boolean, default: true },
