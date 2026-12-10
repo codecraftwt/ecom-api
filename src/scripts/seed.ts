@@ -91,10 +91,10 @@ async function seed(): Promise<void> {
       name: 'My E-Commerce Store',
       tagline: 'Modern Commerce Platform',
       supportEmail: 'support@ecom.local',
-      currency: 'USD',
-      currencySymbol: '$',
-      timezone: 'UTC',
-      locale: 'en-US',
+      currency: 'INR',
+      currencySymbol: '₹',
+      timezone: 'Asia/Kolkata',
+      locale: 'en-IN',
     });
     console.log('Seeded default StoreConfig');
   }
