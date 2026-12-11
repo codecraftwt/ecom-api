@@ -20,7 +20,7 @@ export const ORDER_STATUSES: OrderStatus[] = [
   'cancelled',
   'refunded',
 ];
-const PAYMENT_METHODS: PaymentMethod[] = ['cod', 'stripe', 'razorpay'];
+const PAYMENT_METHODS: PaymentMethod[] = ['cod', 'razorpay'];
 const PAYMENT_STATUSES: PaymentStatus[] = [
   'pending',
   'paid',

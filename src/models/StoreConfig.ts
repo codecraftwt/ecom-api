@@ -14,8 +14,10 @@ export interface IStoreConfig extends Document {
     coupons: boolean;
     inventoryAlerts: boolean;
     codEnabled: boolean;
-    stripeEnabled: boolean;
     razorpayEnabled: boolean;
+  };
+  paymentConfig: {
+    razorpayKeyId?: string;
   };
   taxConfig: {
     enabled: boolean;
@@ -46,8 +48,10 @@ const storeConfigSchema = new Schema<IStoreConfig>(
       coupons: { type: Boolean, default: true },
       inventoryAlerts: { type: Boolean, default: true },
       codEnabled: { type: Boolean, default: true },
-      stripeEnabled: { type: Boolean, default: false },
-      razorpayEnabled: { type: Boolean, default: false },
+      razorpayEnabled: { type: Boolean, default: true },
+    },
+    paymentConfig: {
+      razorpayKeyId: { type: String, trim: true, default: '' },
     },
     taxConfig: {
       enabled: { type: Boolean, default: false },

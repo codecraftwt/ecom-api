@@ -9,7 +9,7 @@ export type OrderStatus =
   | 'cancelled'
   | 'refunded';
 
-export type PaymentMethod = 'cod' | 'stripe' | 'razorpay';
+export type PaymentMethod = 'cod' | 'razorpay';
 export type PaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded' | 'partially_refunded';
 
 export interface IOrderItem {
@@ -57,6 +57,10 @@ export interface IOrder extends Document {
     method: PaymentMethod;
     status: PaymentStatus;
     transactionId?: string;
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+    razorpaySignature?: string;
+    failureReason?: string;
     refundedAmount: number;
     paidAt?: Date;
   };
@@ -126,13 +130,17 @@ const orderSchema = new Schema<IOrder>(
       country: { type: String, required: true },
     },
     payment: {
-      method: { type: String, enum: ['cod', 'stripe', 'razorpay'], default: 'cod' },
+      method: { type: String, enum: ['cod', 'razorpay'], default: 'cod' },
       status: {
         type: String,
         enum: ['pending', 'paid', 'failed', 'refunded', 'partially_refunded'],
         default: 'pending',
       },
       transactionId: { type: String },
+      razorpayOrderId: { type: String, index: true },
+      razorpayPaymentId: { type: String, index: true },
+      razorpaySignature: { type: String },
+      failureReason: { type: String },
       refundedAmount: { type: Number, default: 0, min: 0 },
       paidAt: { type: Date },
     },

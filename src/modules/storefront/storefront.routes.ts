@@ -16,6 +16,11 @@ import { User } from '../../models/User.js';
 import { evaluateCoupon } from '../../services/coupons.js';
 import { notifyStaff } from '../../services/notify.js';
 import { placeOrder } from '../../services/orders.js';
+import { finalizePaidOrder, markOrderPaymentFailed } from '../../services/orderSettlement.js';
+import {
+  createRazorpayOrder,
+  verifyRazorpayPaymentSignature,
+} from '../../services/razorpay.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { idParamSchema } from '../../utils/schemas.js';
@@ -39,8 +44,20 @@ const checkoutSchema = z.object({
     postalCode: z.string().min(2),
     country: z.string().min(2),
   }),
-  paymentMethod: z.enum(['cod', 'stripe', 'razorpay']).default('cod'),
+  paymentMethod: z.enum(['cod', 'razorpay']).default('cod'),
   couponCode: z.string().optional(),
+});
+
+const razorpayVerifySchema = z.object({
+  orderId: z.string().regex(/^[0-9a-fA-F]{24}$/),
+  razorpayOrderId: z.string().min(1),
+  razorpayPaymentId: z.string().min(1),
+  razorpaySignature: z.string().min(1),
+});
+
+const razorpayFailureSchema = z.object({
+  orderId: z.string().regex(/^[0-9a-fA-F]{24}$/),
+  reason: z.string().max(300).optional(),
 });
 
 const validateCouponSchema = z.object({
@@ -70,7 +87,6 @@ const reviewSchema = z.object({
 
 const PAYMENT_FLAGS = {
   cod: 'codEnabled',
-  stripe: 'stripeEnabled',
   razorpay: 'razorpayEnabled',
 } as const;
 
@@ -441,6 +457,162 @@ router.post(
     await Cart.updateOne({ user: req.user!.id }, { $set: { items: [] } });
 
     res.status(201).json({ success: true, data: order });
+  }),
+);
+
+router.post(
+  '/payments/razorpay/order',
+  authenticate,
+  authorize(PERMISSIONS.ORDERS_OWN),
+  validate({ body: checkoutSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const cart = await Cart.findOne({ user: req.user!.id });
+    if (!cart || cart.items.length === 0) {
+      throw ApiError.badRequest('Your cart is empty');
+    }
+
+    const store = await StoreConfig.findOne();
+    if (store && !store.featureFlags.razorpayEnabled) {
+      throw ApiError.badRequest('Razorpay is not enabled for this store');
+    }
+
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+
+    const order = await placeOrder({
+      customer,
+      lines: cart.items.map((item) => ({
+        productId: item.product.toString(),
+        sku: item.sku,
+        quantity: item.quantity,
+      })),
+      shippingAddress: req.body.shippingAddress,
+      paymentMethod: 'razorpay',
+      paymentStatus: 'pending',
+      couponCode: req.body.couponCode || undefined,
+      channel: 'app',
+      actor: { id: req.user!.id, ip: req.ip },
+    });
+
+    try {
+      const rzp = await createRazorpayOrder({
+        amountRupees: order.pricing.grandTotal,
+        currency: store?.currency || 'INR',
+        receipt: order.orderNumber,
+        notes: {
+          orderId: order._id.toString(),
+          orderNumber: order.orderNumber,
+        },
+      });
+
+      order.payment.razorpayOrderId = rzp.id;
+      await order.save();
+
+      res.status(201).json({
+        success: true,
+        data: {
+          order,
+          razorpay: {
+            keyId: rzp.keyId,
+            orderId: rzp.id,
+            amount: rzp.amount,
+            currency: rzp.currency,
+            name: store?.name || 'Store',
+            description: `Order ${order.orderNumber}`,
+            prefill: {
+              name: req.user!.name,
+              email: req.user!.email,
+              contact: req.body.shippingAddress.phone || customer.phone || '',
+            },
+          },
+        },
+      });
+    } catch (err) {
+      // Release reserved stock if Razorpay order creation fails
+      await markOrderPaymentFailed(
+        order,
+        err instanceof Error ? err.message : 'Razorpay order creation failed',
+        req.user!.id,
+      );
+      throw err;
+    }
+  }),
+);
+
+router.post(
+  '/payments/razorpay/verify',
+  authenticate,
+  authorize(PERMISSIONS.ORDERS_OWN),
+  validate({ body: razorpayVerifySchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const order = await Order.findOne({
+      _id: req.body.orderId,
+      customer: customer._id,
+    });
+    if (!order) {
+      throw ApiError.notFound('Order not found');
+    }
+    if (
+      order.payment.razorpayOrderId &&
+      order.payment.razorpayOrderId !== req.body.razorpayOrderId
+    ) {
+      throw ApiError.badRequest('Razorpay order ID mismatch');
+    }
+
+    const valid = verifyRazorpayPaymentSignature({
+      razorpayOrderId: req.body.razorpayOrderId,
+      razorpayPaymentId: req.body.razorpayPaymentId,
+      razorpaySignature: req.body.razorpaySignature,
+    });
+    if (!valid) {
+      await markOrderPaymentFailed(order, 'Invalid payment signature', req.user!.id);
+      throw ApiError.badRequest('Payment signature verification failed');
+    }
+
+    const settled = await finalizePaidOrder(order, {
+      razorpayPaymentId: req.body.razorpayPaymentId,
+      razorpaySignature: req.body.razorpaySignature,
+      actorUserId: req.user!.id,
+      source: 'client_verify',
+    });
+
+    res.json({ success: true, data: settled });
+  }),
+);
+
+router.post(
+  '/payments/razorpay/failure',
+  authenticate,
+  authorize(PERMISSIONS.ORDERS_OWN),
+  validate({ body: razorpayFailureSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const order = await Order.findOne({
+      _id: req.body.orderId,
+      customer: customer._id,
+    });
+    if (!order) {
+      throw ApiError.notFound('Order not found');
+    }
+
+    const updated = await markOrderPaymentFailed(
+      order,
+      req.body.reason || 'Payment cancelled by user',
+      req.user!.id,
+    );
+    res.json({ success: true, data: updated });
   }),
 );
 

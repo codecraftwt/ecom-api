@@ -26,6 +26,7 @@ import { roleRoutes } from './modules/roles/roles.routes.js';
 import { searchRoutes } from './modules/search/search.routes.js';
 import { storefrontRoutes } from './modules/storefront/storefront.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
+import { razorpayWebhookRoutes } from './modules/webhooks/razorpayWebhook.routes.js';
 
 export function createApp(): Express {
   const app = express();
@@ -40,6 +41,12 @@ export function createApp(): Express {
       origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN.split(',').map((o) => o.trim()),
       credentials: true,
     }),
+  );
+  // Webhooks need the raw body Buffer for HMAC signature verification before express.json()
+  app.use(
+    '/api/v1/webhooks',
+    express.raw({ type: 'application/json', limit: '2mb' }),
+    razorpayWebhookRoutes,
   );
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());

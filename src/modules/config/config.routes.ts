@@ -91,11 +91,14 @@ router.patch(
   validate({ body: updateStoreConfigSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     const store = await ensureStoreConfig();
-    const { featureFlags, taxConfig, shippingConfig, ...rest } = req.body;
+    const { featureFlags, paymentConfig, taxConfig, shippingConfig, ...rest } = req.body;
 
     Object.assign(store, rest);
     if (featureFlags) {
       store.featureFlags = { ...store.featureFlags, ...featureFlags };
+    }
+    if (paymentConfig) {
+      store.paymentConfig = { ...store.paymentConfig, ...paymentConfig };
     }
     if (taxConfig) {
       store.taxConfig = { ...store.taxConfig, ...taxConfig };

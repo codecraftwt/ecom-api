@@ -24,7 +24,7 @@ export const createOrderSchema = z.object({
     )
     .min(1, 'Order must contain at least one item'),
   shippingAddress: shippingAddressSchema,
-  paymentMethod: z.enum(['cod', 'stripe', 'razorpay']).default('cod'),
+  paymentMethod: z.enum(['cod', 'razorpay']).default('cod'),
   paymentStatus: z.enum(['pending', 'paid']).default('pending'),
   couponCode: z.string().max(40).optional(),
   discountTotal: z.number().min(0).default(0),

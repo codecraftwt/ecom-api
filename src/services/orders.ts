@@ -12,6 +12,7 @@ import { Product } from '../models/Product.js';
 import { IStoreConfig, StoreConfig } from '../models/StoreConfig.js';
 import { ApiError } from '../utils/ApiError.js';
 import { recordAudit } from './audit.js';
+import { refundRazorpayPayment } from './razorpay.js';
 import { claimCouponUse, evaluateCoupon, releaseCouponUse } from './coupons.js';
 import { logStockChanges, restockItems, takeStock, undoStock } from './inventory.js';
 import { notifyStaff } from './notify.js';
@@ -305,6 +306,10 @@ export async function refundOrder(
     throw ApiError.badRequest('Items can only be returned to stock with a full refund');
   }
   const status: OrderStatus = isFull ? 'refunded' : order.status;
+
+  if (order.payment.method === 'razorpay' && order.payment.razorpayPaymentId) {
+    await refundRazorpayPayment(order.payment.razorpayPaymentId, refund.amount);
+  }
 
   const updated = await Order.findOneAndUpdate(
     {

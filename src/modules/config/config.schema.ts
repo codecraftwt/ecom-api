@@ -75,8 +75,13 @@ export const updateStoreConfigSchema = z.object({
       coupons: z.boolean(),
       inventoryAlerts: z.boolean(),
       codEnabled: z.boolean(),
-      stripeEnabled: z.boolean(),
       razorpayEnabled: z.boolean(),
+    })
+    .partial()
+    .optional(),
+  paymentConfig: z
+    .object({
+      razorpayKeyId: z.string().trim(),
     })
     .partial()
     .optional(),
