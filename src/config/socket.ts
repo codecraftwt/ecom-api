@@ -1,7 +1,10 @@
 import { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
-import { env } from './env.js';
+import { isStaffRole } from '../constants/permissions.js';
+import { IRole } from '../models/Role.js';
+import { User } from '../models/User.js';
 import { verifyAccessToken } from '../utils/jwt.js';
+import { env } from './env.js';
 
 let io: Server | null = null;
 
@@ -19,17 +22,20 @@ export function initSocket(httpServer: HttpServer): Server {
       next(new Error('Authentication required'));
       return;
     }
-    try {
+    void (async () => {
       const decoded = verifyAccessToken(token);
+      const user = await User.findById(decoded.sub).populate<{ role: IRole }>('role');
+      if (!user?.isActive || !user.role) throw new Error('Inactive account');
       socket.data.userId = decoded.sub;
-      next();
-    } catch {
-      next(new Error('Invalid token'));
-    }
+      socket.data.isStaff = isStaffRole(user.role.permissions);
+    })().then(
+      () => next(),
+      () => next(new Error('Invalid token')),
+    );
   });
 
   io.on('connection', (socket) => {
-    socket.join('admins');
+    if (socket.data.isStaff) void socket.join('admins');
   });
 
   return io;

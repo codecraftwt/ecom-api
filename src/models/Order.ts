@@ -41,6 +41,8 @@ export interface IOrder extends Document {
     shippingTotal: number;
     grandTotal: number;
   };
+  couponCode?: string;
+  channel?: 'app' | 'admin';
   shippingAddress: {
     name: string;
     phone?: string;
@@ -56,6 +58,7 @@ export interface IOrder extends Document {
     status: PaymentStatus;
     transactionId?: string;
     refundedAmount: number;
+    paidAt?: Date;
   };
   fulfillment: {
     carrier?: string;
@@ -110,6 +113,8 @@ const orderSchema = new Schema<IOrder>(
       shippingTotal: { type: Number, default: 0, min: 0 },
       grandTotal: { type: Number, required: true, min: 0 },
     },
+    couponCode: { type: String, index: true },
+    channel: { type: String, enum: ['app', 'admin'] },
     shippingAddress: {
       name: { type: String, required: true },
       phone: { type: String },
@@ -129,6 +134,7 @@ const orderSchema = new Schema<IOrder>(
       },
       transactionId: { type: String },
       refundedAmount: { type: Number, default: 0, min: 0 },
+      paidAt: { type: Date },
     },
     fulfillment: {
       carrier: { type: String },
@@ -147,5 +153,7 @@ const orderSchema = new Schema<IOrder>(
   },
   { timestamps: true },
 );
+
+orderSchema.index({ createdAt: -1 });
 
 export const Order = mongoose.model<IOrder>('Order', orderSchema);

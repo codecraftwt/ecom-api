@@ -1,4 +1,6 @@
 import { NextFunction, Request, Response } from 'express';
+import mongoose from 'mongoose';
+import multer from 'multer';
 import { ZodError } from 'zod';
 import { env } from '../config/env.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -25,12 +27,37 @@ export function errorHandler(
     return;
   }
 
-  if (err instanceof ZodError) {
+  if (err instanceof mongoose.Error.CastError || err instanceof mongoose.Error.ValidationError) {
     res.status(400).json({
       success: false,
       error: {
         code: 'VALIDATION_ERROR',
-        message: 'Validation failed',
+        message:
+          err instanceof mongoose.Error.CastError ? `Invalid value for "${err.path}"` : err.message,
+      },
+    });
+    return;
+  }
+
+  if (err instanceof multer.MulterError) {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'UPLOAD_ERROR',
+        message: err.code === 'LIMIT_FILE_SIZE' ? 'Images can be up to 5 MB' : err.message,
+      },
+    });
+    return;
+  }
+
+  if (err instanceof ZodError) {
+    const issue = err.issues[0];
+    const field = issue?.path.join('.');
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: issue ? `${field ? `${field}: ` : ''}${issue.message}` : 'Validation failed',
         details: err.flatten().fieldErrors,
       },
     });

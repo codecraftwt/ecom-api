@@ -22,6 +22,11 @@ export interface IStoreConfig extends Document {
     ratePercent: number;
     pricesIncludeTax: boolean;
   };
+  shippingConfig: {
+    flatFee: number;
+    /** Orders from this amount ship free. 0 means the fee always applies. */
+    freeAbove: number;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -48,6 +53,10 @@ const storeConfigSchema = new Schema<IStoreConfig>(
       enabled: { type: Boolean, default: false },
       ratePercent: { type: Number, default: 0, min: 0, max: 100 },
       pricesIncludeTax: { type: Boolean, default: false },
+    },
+    shippingConfig: {
+      flatFee: { type: Number, default: 0, min: 0 },
+      freeAbove: { type: Number, default: 0, min: 0 },
     },
   },
   { timestamps: true },

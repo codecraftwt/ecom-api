@@ -2,12 +2,34 @@ import { Request, Response, Router } from 'express';
 import { PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
+import { Category } from '../../models/Category.js';
+import { Customer } from '../../models/Customer.js';
 import { InventoryLog } from '../../models/InventoryLog.js';
-import { Product } from '../../models/Product.js';
+import { IProductVariant, Product } from '../../models/Product.js';
+import { Review } from '../../models/Review.js';
+import { recordAudit } from '../../services/audit.js';
+import { adjustStock, logStockChanges } from '../../services/inventory.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
+import { runBulk } from '../../utils/bulk.js';
+import { sendCsv } from '../../utils/csv.js';
+import {
+  EXPORT_LIMIT,
+  getDateFilter,
+  getPagination,
+  getSort,
+  numberRange,
+  paginationMeta,
+  queryList,
+  queryNumber,
+  queryObjectId,
+  queryString,
+  searchRegex,
+} from '../../utils/query.js';
+import { generateUniqueSlug } from '../../utils/slug.js';
 import {
   adjustInventorySchema,
+  bulkProductSchema,
   createProductSchema,
   productIdParamSchema,
   updateProductSchema,
@@ -15,98 +37,161 @@ import {
 
 const router = Router();
 
-function toSlug(value: string): string {
-  return value
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
+const PRODUCT_SORTS = {
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  title: 'title',
+  price: 'variants.price',
+  stock: 'variants.stockQty',
+  status: 'status',
+};
+
+function anyVariant(condition: Record<string, unknown>) {
+  return {
+    $expr: { $anyElementTrue: { $map: { input: '$variants', as: 'v', in: condition } } },
+  };
 }
 
-async function generateUniqueSlug(title: string, excludeId?: string): Promise<string> {
-  const base = toSlug(title) || 'product';
-  let candidate = base;
-  let counter = 1;
+async function buildProductFilter(req: Request): Promise<Record<string, unknown>> {
+  const and: Record<string, unknown>[] = [];
 
-  while (true) {
-    const existing = await Product.findOne({
-      slug: candidate,
-      ...(excludeId ? { _id: { $ne: excludeId } } : {}),
-    });
-    if (!existing) return candidate;
-    counter += 1;
-    candidate = `${base}-${counter}`;
+  const statuses = queryList(req, 'status', ['draft', 'active', 'archived']);
+  if (statuses.length) and.push({ status: { $in: statuses } });
+
+  if (queryString(req, 'categoryId') === 'none') {
+    and.push({ categories: { $size: 0 } });
+  } else {
+    const category = queryObjectId(req, 'categoryId');
+    if (category) and.push({ categories: category });
   }
-}
 
-router.use(authenticate);
+  const tag = queryString(req, 'tag');
+  if (tag) and.push({ tags: tag });
 
-// List products with search, status, category, and lowStock filters
-router.get(
-  '/',
-  authorize(PERMISSIONS.PRODUCTS_READ),
-  asyncHandler(async (req: Request, res: Response) => {
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const status = typeof req.query.status === 'string' ? req.query.status : '';
-    const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : '';
-    const lowStock = req.query.lowStock === 'true';
-
-    const filter: Record<string, unknown> = {};
-    if (status && ['draft', 'active', 'archived'].includes(status)) {
-      filter.status = status;
-    }
-    if (categoryId) {
-      filter.categories = categoryId;
-    }
-    if (q) {
-      const regex = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [
+  const q = queryString(req, 'q');
+  if (q) {
+    const regex = searchRegex(q);
+    and.push({
+      $or: [
         { title: regex },
         { tags: regex },
         { 'variants.sku': regex },
         { 'variants.barcode': regex },
-      ];
-    }
-    if (lowStock) {
-      filter.$expr = {
-        $gt: [
-          {
-            $size: {
-              $filter: {
-                input: '$variants',
-                as: 'v',
-                cond: { $lte: ['$$v.stockQty', '$$v.lowStockThreshold'] },
-              },
-            },
-          },
-          0,
-        ],
-      };
-    }
+      ],
+    });
+  }
+
+  const stock = queryString(req, 'stock');
+  if (stock === 'low' || req.query.lowStock === 'true') {
+    and.push(anyVariant({ $lte: ['$$v.stockQty', '$$v.lowStockThreshold'] }));
+  }
+  if (stock === 'out') and.push({ variants: { $not: { $elemMatch: { stockQty: { $gt: 0 } } } } });
+  if (stock === 'in') and.push({ 'variants.stockQty': { $gt: 0 } });
+
+  const price = numberRange(queryNumber(req, 'minPrice'), queryNumber(req, 'maxPrice'));
+  if (price) and.push({ variants: { $elemMatch: { price } } });
+  if (req.query.onSale === 'true') {
+    and.push(anyVariant({ $gt: [{ $ifNull: ['$$v.compareAtPrice', 0] }, '$$v.price'] }));
+  }
+  if (req.query.noImage === 'true') and.push({ images: { $size: 0 } });
+
+  const createdAt = await getDateFilter(req);
+  if (createdAt) and.push({ createdAt });
+
+  return and.length ? { $and: and } : {};
+}
+
+async function assertSkusAvailable(variants: Array<{ sku: string }>, excludeId?: string) {
+  const skus = variants.map((v) => v.sku);
+  const repeated = skus.find((sku, i) => skus.indexOf(sku) !== i);
+  if (repeated) {
+    throw ApiError.badRequest(`SKU ${repeated} is used twice on this product`);
+  }
+  const conflict = await Product.findOne({
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+    'variants.sku': { $in: skus },
+  });
+  if (conflict) {
+    const taken = conflict.variants.find((v) => skus.includes(v.sku))?.sku;
+    throw ApiError.conflict(`SKU ${taken} already belongs to "${conflict.title}"`);
+  }
+}
+
+async function removeProduct(id: string): Promise<string> {
+  const product = await Product.findById(id);
+  if (!product) throw ApiError.notFound('Product not found');
+  await product.deleteOne();
+  await Promise.all([
+    Review.deleteMany({ product: product._id }),
+    Customer.updateMany({ wishlist: product._id }, { $pull: { wishlist: product._id } }),
+  ]);
+  return product.title;
+}
+
+router.use(authenticate);
+
+router.get(
+  '/',
+  authorize(PERMISSIONS.PRODUCTS_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit, skip } = getPagination(req);
+    const filter = await buildProductFilter(req);
 
     const [items, total] = await Promise.all([
       Product.find(filter)
         .populate('categories', 'name slug')
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
+        .sort(getSort(req, PRODUCT_SORTS))
+        .skip(skip)
         .limit(limit),
       Product.countDocuments(filter),
     ]);
 
     res.json({
       success: true,
-      data: {
-        items,
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages: Math.ceil(total / limit) || 1,
-        },
-      },
+      data: { items, pagination: paginationMeta(page, limit, total) },
     });
+  }),
+);
+
+router.get(
+  '/tags',
+  authorize(PERMISSIONS.PRODUCTS_READ),
+  asyncHandler(async (_req: Request, res: Response) => {
+    const tags = await Product.distinct('tags');
+    res.json({ success: true, data: tags.filter(Boolean).sort() });
+  }),
+);
+
+// One line per variant, because price and stock belong to the variant
+router.get(
+  '/export',
+  authorize(PERMISSIONS.PRODUCTS_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const products = await Product.find(await buildProductFilter(req))
+      .populate<{ categories: Array<{ name: string }> }>('categories', 'name')
+      .sort(getSort(req, PRODUCT_SORTS))
+      .limit(EXPORT_LIMIT)
+      .lean();
+    sendCsv(
+      res,
+      'products',
+      [
+        { label: 'Product', value: (r) => r.product.title },
+        { label: 'Status', value: (r) => r.product.status },
+        { label: 'Categories', value: (r) => r.product.categories.map((c) => c.name).join('; ') },
+        { label: 'Tags', value: (r) => r.product.tags.join('; ') },
+        { label: 'SKU', value: (r) => r.variant.sku },
+        { label: 'Variant', value: (r) => r.variant.title },
+        { label: 'Price', value: (r) => r.variant.price },
+        { label: 'Compare at price', value: (r) => r.variant.compareAtPrice },
+        { label: 'Cost price', value: (r) => r.variant.costPrice },
+        { label: 'Stock', value: (r) => r.variant.stockQty },
+        { label: 'Low stock at', value: (r) => r.variant.lowStockThreshold },
+        { label: 'Barcode', value: (r) => r.variant.barcode },
+        { label: 'Created at', value: (r) => r.product.createdAt },
+      ],
+      products.flatMap((product) => product.variants.map((variant) => ({ product, variant }))),
+    );
   }),
 );
 
@@ -130,6 +215,79 @@ router.get(
   }),
 );
 
+router.post(
+  '/bulk',
+  authorize(PERMISSIONS.PRODUCTS_WRITE),
+  validate({ body: bulkProductSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { body } = req;
+    if (body.action === 'addCategory' && !(await Category.exists({ _id: body.categoryId }))) {
+      throw ApiError.badRequest('Category not found');
+    }
+
+    const result = await runBulk(body.ids, async (id) => {
+      if (body.action === 'delete') {
+        await removeProduct(id);
+        return;
+      }
+      const product = await Product.findById(id);
+      if (!product) throw ApiError.notFound('Product not found');
+
+      // Only the changed fields are written, so a sale happening meanwhile keeps its stock count.
+      switch (body.action) {
+        case 'status':
+          await Product.updateOne({ _id: id }, { $set: { status: body.status } });
+          break;
+        case 'addCategory':
+          await Product.updateOne({ _id: id }, { $addToSet: { categories: body.categoryId } });
+          break;
+        case 'removeCategory':
+          await Product.updateOne({ _id: id }, { $pull: { categories: body.categoryId } });
+          break;
+        case 'addTag':
+          await Product.updateOne({ _id: id }, { $addToSet: { tags: body.tag } });
+          break;
+        case 'removeTag':
+          await Product.updateOne({ _id: id }, { $pull: { tags: body.tag } });
+          break;
+        case 'price':
+          for (const { sku, price, compareAtPrice } of product.variants) {
+            const set: Record<string, number> = {
+              'variants.$.price': Number((price * (1 + body.percent / 100)).toFixed(2)),
+            };
+            if (body.markAsSale && body.percent < 0) {
+              set['variants.$.compareAtPrice'] = Math.max(compareAtPrice ?? 0, price);
+            }
+            await Product.updateOne({ _id: id, 'variants.sku': sku }, { $set: set });
+          }
+          break;
+        case 'endSale':
+          for (const { sku, price, compareAtPrice } of product.variants) {
+            if (!compareAtPrice || compareAtPrice <= price) continue;
+            await Product.updateOne(
+              { _id: id, 'variants.sku': sku },
+              {
+                $set: { 'variants.$.price': compareAtPrice },
+                $unset: { 'variants.$.compareAtPrice': '' },
+              },
+            );
+          }
+          break;
+      }
+    });
+
+    recordAudit({
+      actorId: req.user!.id,
+      action: `product.bulk_${body.action}`,
+      resource: 'product',
+      summary: `Bulk "${body.action}" on ${result.updated} product(s)`,
+      metadata: body,
+      ip: req.ip,
+    });
+    res.json({ success: true, data: result });
+  }),
+);
+
 router.get(
   '/:id',
   authorize(PERMISSIONS.PRODUCTS_READ),
@@ -148,45 +306,94 @@ router.post(
   authorize(PERMISSIONS.PRODUCTS_WRITE),
   validate({ body: createProductSchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const normalizedVariants = req.body.variants.map((v: { sku: string }) => ({
+    const variants = req.body.variants.map((v: IProductVariant) => ({
       ...v,
-      sku: v.sku.trim().toUpperCase(),
+      sku: v.sku.toUpperCase(),
     }));
+    await assertSkusAvailable(variants);
 
-    const skus = normalizedVariants.map((v: { sku: string }) => v.sku);
-    if (new Set(skus).size !== skus.length) {
-      throw ApiError.badRequest('Duplicate SKU within product variants');
-    }
-
-    const skuConflict = await Product.findOne({ 'variants.sku': { $in: skus } });
-    if (skuConflict) {
-      throw ApiError.conflict('One or more SKUs already exist on another product');
-    }
-
-    const slug = await generateUniqueSlug(req.body.title);
     const product = await Product.create({
       ...req.body,
-      slug,
-      variants: normalizedVariants,
+      slug: await generateUniqueSlug(Product, req.body.title, 'product'),
+      variants,
     });
 
-    // Log initial stock for each variant with stockQty > 0
-    const initialLogs = product.variants
-      .filter((v) => v.stockQty > 0)
-      .map((v) => ({
-        product: product._id,
-        sku: v.sku,
-        delta: v.stockQty,
-        previousQty: 0,
-        newQty: v.stockQty,
-        reason: 'restock' as const,
+    await logStockChanges(
+      product.variants
+        .filter((v) => v.stockQty > 0)
+        .map((v) => ({
+          productId: product._id.toString(),
+          sku: v.sku,
+          delta: v.stockQty,
+          previousQty: 0,
+          newQty: v.stockQty,
+        })),
+      {
+        reason: 'restock',
         note: 'Initial stock on product creation',
-        actor: req.user!.id,
-      }));
+        actorId: req.user!.id,
+      },
+    );
+    recordAudit({
+      actorId: req.user!.id,
+      action: 'product.created',
+      resource: 'product',
+      resourceId: product._id.toString(),
+      summary: `Created product "${product.title}"`,
+      ip: req.ip,
+    });
 
-    if (initialLogs.length > 0) {
-      await InventoryLog.insertMany(initialLogs);
+    const populated = await product.populate('categories', 'name slug');
+    res.status(201).json({ success: true, data: populated });
+  }),
+);
+
+router.post(
+  '/:id/duplicate',
+  authorize(PERMISSIONS.PRODUCTS_WRITE),
+  validate({ params: productIdParamSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const source = await Product.findById(req.params.id).lean();
+    if (!source) {
+      throw ApiError.notFound('Product not found');
     }
+
+    const title = `${source.title} (Copy)`;
+    const variants: IProductVariant[] = [];
+    for (const variant of source.variants) {
+      let n = 1;
+      let sku = `${variant.sku}-COPY`;
+      while (
+        variants.some((v) => v.sku === sku) ||
+        (await Product.exists({ 'variants.sku': sku }))
+      ) {
+        n += 1;
+        sku = `${variant.sku}-COPY${n}`;
+      }
+      // Barcodes identify one physical item, and the copy starts with nothing on the shelf.
+      variants.push({ ...variant, sku, stockQty: 0, barcode: undefined });
+    }
+
+    const product = await Product.create({
+      title,
+      slug: await generateUniqueSlug(Product, title, 'product'),
+      description: source.description,
+      categories: source.categories,
+      tags: source.tags,
+      images: source.images,
+      hasVariants: source.hasVariants,
+      seo: source.seo,
+      variants,
+      status: 'draft',
+    });
+    recordAudit({
+      actorId: req.user!.id,
+      action: 'product.duplicated',
+      resource: 'product',
+      resourceId: product._id.toString(),
+      summary: `Duplicated product "${source.title}"`,
+      ip: req.ip,
+    });
 
     const populated = await product.populate('categories', 'name slug');
     res.status(201).json({ success: true, data: populated });
@@ -204,28 +411,19 @@ router.patch(
       throw ApiError.notFound('Product not found');
     }
 
+    const stockBefore = new Map(product.variants.map((v) => [v.sku, v.stockQty]));
     if (req.body.variants) {
-      const normalizedVariants = req.body.variants.map((v: { sku: string }) => ({
-        ...v,
-        sku: v.sku.trim().toUpperCase(),
-      }));
-      const skus = normalizedVariants.map((v: { sku: string }) => v.sku);
-      if (new Set(skus).size !== skus.length) {
-        throw ApiError.badRequest('Duplicate SKU within product variants');
-      }
-      const skuConflict = await Product.findOne({
-        _id: { $ne: id },
-        'variants.sku': { $in: skus },
+      const variants = req.body.variants.map((v: IProductVariant) => {
+        const sku = v.sku.toUpperCase();
+        return { ...v, sku, stockQty: v.stockQty ?? stockBefore.get(sku) ?? 0 };
       });
-      if (skuConflict) {
-        throw ApiError.conflict('One or more SKUs already exist on another product');
-      }
-      product.variants = normalizedVariants;
+      await assertSkusAvailable(variants, id);
+      product.variants = variants;
     }
 
     if (req.body.title !== undefined && req.body.title !== product.title) {
       product.title = req.body.title;
-      product.slug = await generateUniqueSlug(req.body.title, id);
+      product.slug = await generateUniqueSlug(Product, req.body.title, 'product', id);
     }
     if (req.body.description !== undefined) product.description = req.body.description;
     if (req.body.categories !== undefined) product.categories = req.body.categories;
@@ -236,6 +434,31 @@ router.patch(
     if (req.body.seo !== undefined) product.seo = req.body.seo;
 
     await product.save();
+
+    await logStockChanges(
+      product.variants
+        .map((v) => {
+          const previousQty = stockBefore.get(v.sku) ?? 0;
+          return {
+            productId: id,
+            sku: v.sku,
+            delta: v.stockQty - previousQty,
+            previousQty,
+            newQty: v.stockQty,
+          };
+        })
+        .filter((change) => change.delta !== 0),
+      { reason: 'adjustment', note: 'Changed in the product editor', actorId: req.user!.id },
+    );
+    recordAudit({
+      actorId: req.user!.id,
+      action: 'product.updated',
+      resource: 'product',
+      resourceId: id,
+      summary: `Updated product "${product.title}" (${Object.keys(req.body).join(', ')})`,
+      ip: req.ip,
+    });
+
     const populated = await product.populate('categories', 'name slug');
     res.json({ success: true, data: populated });
   }),
@@ -246,12 +469,16 @@ router.delete(
   authorize(PERMISSIONS.PRODUCTS_WRITE),
   validate({ params: productIdParamSchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const product = await Product.findById(req.params.id);
-    if (!product) {
-      throw ApiError.notFound('Product not found');
-    }
-
-    await product.deleteOne();
+    const id = String(req.params.id);
+    const title = await removeProduct(id);
+    recordAudit({
+      actorId: req.user!.id,
+      action: 'product.deleted',
+      resource: 'product',
+      resourceId: id,
+      summary: `Deleted product "${title}"`,
+      ip: req.ip,
+    });
     res.json({ success: true, message: 'Product deleted' });
   }),
 );
@@ -262,46 +489,22 @@ router.post(
   authorize(PERMISSIONS.PRODUCTS_WRITE),
   validate({ params: productIdParamSchema, body: adjustInventorySchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const product = await Product.findById(req.params.id);
-    if (!product) {
-      throw ApiError.notFound('Product not found');
-    }
-
+    const productId = String(req.params.id);
     const sku = req.body.sku.trim().toUpperCase();
-    const variant = product.variants.find((v) => v.sku === sku);
-    if (!variant) {
-      throw ApiError.notFound(`Variant SKU "${sku}" not found on this product`);
-    }
-
-    const previousQty = variant.stockQty;
-    const newQty = previousQty + req.body.delta;
-    if (newQty < 0) {
-      throw ApiError.badRequest(
-        `Insufficient stock for ${sku}: current ${previousQty}, requested change ${req.body.delta}`,
-      );
-    }
-
-    variant.stockQty = newQty;
-    await product.save();
-
-    const log = await InventoryLog.create({
-      product: product._id,
+    await adjustStock({
+      productId,
       sku,
       delta: req.body.delta,
-      previousQty,
-      newQty,
       reason: req.body.reason,
       note: req.body.note,
-      actor: req.user!.id,
+      actorId: req.user!.id,
     });
 
-    res.json({
-      success: true,
-      data: {
-        product,
-        log,
-      },
-    });
+    const [product, log] = await Promise.all([
+      Product.findById(productId),
+      InventoryLog.findOne({ product: productId, sku }).sort({ createdAt: -1 }),
+    ]);
+    res.json({ success: true, data: { product, log } });
   }),
 );
 

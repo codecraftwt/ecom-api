@@ -91,7 +91,7 @@ router.patch(
   validate({ body: updateStoreConfigSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     const store = await ensureStoreConfig();
-    const { featureFlags, taxConfig, ...rest } = req.body;
+    const { featureFlags, taxConfig, shippingConfig, ...rest } = req.body;
 
     Object.assign(store, rest);
     if (featureFlags) {
@@ -101,13 +101,17 @@ router.patch(
       store.taxConfig = { ...store.taxConfig, ...taxConfig };
     }
 
+    if (shippingConfig) {
+      store.shippingConfig = { ...store.shippingConfig, ...shippingConfig };
+    }
+
     await store.save();
     recordAudit({
       actorId: req.user!.id,
       action: 'store.updated',
       resource: 'store_config',
       resourceId: store._id.toString(),
-      summary: 'Updated store configuration',
+      summary: `Updated store configuration (${Object.keys(req.body).join(', ')})`,
       ip: req.ip,
     });
     emitAdminEvent('theme:updated', null);

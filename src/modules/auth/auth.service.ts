@@ -60,6 +60,10 @@ export async function registerCustomer(
     });
   }
 
+  if (!customer.isActive) {
+    throw ApiError.forbidden('Your account has been deactivated');
+  }
+
   const passwordHash = await bcrypt.hash(input.password, 12);
   const user = await User.create({
     name: input.name.trim(),

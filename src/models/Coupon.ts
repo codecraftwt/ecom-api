@@ -10,6 +10,7 @@ export interface ICoupon extends Document {
   minOrderAmount: number;
   maxDiscountAmount?: number;
   usageLimit?: number;
+  perCustomerLimit?: number;
   usedCount: number;
   startsAt?: Date;
   endsAt?: Date;
@@ -27,6 +28,7 @@ const couponSchema = new Schema<ICoupon>(
     minOrderAmount: { type: Number, default: 0, min: 0 },
     maxDiscountAmount: { type: Number, min: 0 },
     usageLimit: { type: Number, min: 1 },
+    perCustomerLimit: { type: Number, min: 1 },
     usedCount: { type: Number, default: 0, min: 0 },
     startsAt: { type: Date },
     endsAt: { type: Date },

@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
-import { Permission } from '../constants/permissions.js';
+import { isStaffRole, Permission } from '../constants/permissions.js';
 import { IRole } from '../models/Role.js';
 import { User } from '../models/User.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -61,6 +61,29 @@ export const authenticate = asyncHandler(async (req: Request, _res: Response, ne
 
   next();
 });
+
+export function userCan(user: AuthenticatedUser, permission: Permission): boolean {
+  return user.role.permissions.includes('*') || user.role.permissions.includes(permission);
+}
+
+/** Any staff account, whatever its role allows. */
+export function requireStaff(req: Request, _res: Response, next: NextFunction): void {
+  next(
+    req.user && isStaffRole(req.user.role.permissions)
+      ? undefined
+      : ApiError.forbidden('This is only available to staff'),
+  );
+}
+
+export function authorizeAny(...permissions: Permission[]) {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    next(
+      req.user && permissions.some((p) => userCan(req.user!, p))
+        ? undefined
+        : ApiError.forbidden('You do not have permission to perform this action'),
+    );
+  };
+}
 
 export function authorize(...requiredPermissions: Permission[]) {
   return (req: Request, _res: Response, next: NextFunction): void => {

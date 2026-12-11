@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isValidTimezone } from '../../utils/query.js';
 
 const hexColor = z.string().regex(/^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/, 'Invalid hex color');
 
@@ -59,8 +60,15 @@ export const updateStoreConfigSchema = z.object({
   supportPhone: z.string().max(30).optional(),
   currency: z.string().length(3).optional(),
   currencySymbol: z.string().min(1).max(5).optional(),
-  timezone: z.string().min(1).optional(),
+  timezone: z
+    .string()
+    .refine(isValidTimezone, 'Use a timezone name such as Asia/Kolkata')
+    .optional(),
   locale: z.string().min(2).optional(),
+  shippingConfig: z
+    .object({ flatFee: z.number().min(0), freeAbove: z.number().min(0) })
+    .partial()
+    .optional(),
   featureFlags: z
     .object({
       reviews: z.boolean(),

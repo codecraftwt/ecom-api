@@ -1,21 +1,24 @@
 import { Request, Response, Router } from 'express';
+import { Types } from 'mongoose';
 import { z } from 'zod';
-import { emitAdminEvent } from '../../config/socket.js';
 import { PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
+import { Banner } from '../../models/Banner.js';
 import { Cart } from '../../models/Cart.js';
 import { Category } from '../../models/Category.js';
-import { Coupon } from '../../models/Coupon.js';
 import { Customer } from '../../models/Customer.js';
-import { InventoryLog } from '../../models/InventoryLog.js';
-import { Notification } from '../../models/Notification.js';
-import { IOrderItem, Order } from '../../models/Order.js';
+import { Order, PaymentMethod } from '../../models/Order.js';
 import { Product } from '../../models/Product.js';
+import { Review } from '../../models/Review.js';
 import { StoreConfig } from '../../models/StoreConfig.js';
 import { User } from '../../models/User.js';
+import { evaluateCoupon } from '../../services/coupons.js';
+import { notifyStaff } from '../../services/notify.js';
+import { placeOrder } from '../../services/orders.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
+import { idParamSchema } from '../../utils/schemas.js';
 
 const router = Router();
 
@@ -59,44 +62,34 @@ const addressPayloadSchema = z.object({
   isDefault: z.boolean().default(false),
 });
 
-async function evaluateCoupon(rawCode: string, subtotal: number) {
-  const code = rawCode.trim().toUpperCase();
-  const coupon = await Coupon.findOne({ code });
-  if (!coupon || !coupon.isActive) {
-    throw ApiError.badRequest('Coupon is invalid or inactive');
-  }
+const reviewSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  title: z.string().trim().max(120).optional(),
+  body: z.string().trim().max(2000).optional(),
+});
 
-  const now = new Date();
-  if (coupon.startsAt && coupon.startsAt > now) {
-    throw ApiError.badRequest('Coupon is not active yet');
-  }
-  if (coupon.endsAt && coupon.endsAt < now) {
-    throw ApiError.badRequest('Coupon has expired');
-  }
-  if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
-    throw ApiError.badRequest('Coupon usage limit reached');
-  }
-  if (subtotal < coupon.minOrderAmount) {
-    throw ApiError.badRequest(`Minimum order amount is ${coupon.minOrderAmount}`);
-  }
+const PAYMENT_FLAGS = {
+  cod: 'codEnabled',
+  stripe: 'stripeEnabled',
+  razorpay: 'razorpayEnabled',
+} as const;
 
-  let discountAmount = 0;
-  if (coupon.type === 'percentage') {
-    discountAmount = (subtotal * coupon.value) / 100;
-    if (coupon.maxDiscountAmount !== undefined) {
-      discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
-    }
-  } else if (coupon.type === 'fixed') {
-    discountAmount = Math.min(subtotal, coupon.value);
-  }
+/** What the store paid for an item is nobody else's business. */
+const PUBLIC_PRODUCT_FIELDS = '-variants.costPrice';
 
-  return {
-    coupon,
-    code: coupon.code,
-    type: coupon.type,
-    discountAmount: Number(discountAmount.toFixed(2)),
-    freeShipping: coupon.type === 'free_shipping',
-  };
+async function assertReviewsEnabled(): Promise<void> {
+  const store = await StoreConfig.findOne().select('featureFlags').lean();
+  if (store && !store.featureFlags.reviews) {
+    throw ApiError.notFound('Reviews are turned off for this store');
+  }
+}
+
+function hasReceived(customerId: string, productId: string) {
+  return Order.exists({
+    customer: customerId,
+    'items.product': productId,
+    'fulfillment.deliveredAt': { $exists: true },
+  });
 }
 
 async function ensureCustomerProfile(userId: string, name: string, email: string) {
@@ -176,6 +169,7 @@ router.get(
     }
 
     const items = await Product.find(filter)
+      .select(PUBLIC_PRODUCT_FIELDS)
       .populate('categories', 'name slug')
       .sort({ createdAt: -1 })
       .limit(50);
@@ -187,10 +181,9 @@ router.get(
 router.get(
   '/products/:id',
   asyncHandler(async (req: Request, res: Response) => {
-    const product = await Product.findOne({ _id: req.params.id, status: 'active' }).populate(
-      'categories',
-      'name slug',
-    );
+    const product = await Product.findOne({ _id: req.params.id, status: 'active' })
+      .select(PUBLIC_PRODUCT_FIELDS)
+      .populate('categories', 'name slug');
     if (!product) {
       throw ApiError.notFound('Product not found');
     }
@@ -198,7 +191,154 @@ router.get(
   }),
 );
 
+// Home screen banners that are switched on, in date, and lead somewhere that still exists
+router.get(
+  '/banners',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const now = new Date();
+    const banners = await Banner.find({
+      isActive: true,
+      $and: [
+        { $or: [{ startsAt: null }, { startsAt: { $lte: now } }] },
+        { $or: [{ endsAt: null }, { endsAt: { $gte: now } }] },
+      ],
+    })
+      .sort({ sortOrder: 1, createdAt: -1 })
+      .lean();
+
+    const idsFor = (type: string) =>
+      banners.flatMap((b) => (b.linkType === type && b.linkValue ? [b.linkValue] : []));
+    const [products, categories] = await Promise.all([
+      Product.find({ _id: { $in: idsFor('product') }, status: 'active' })
+        .select('title images')
+        .lean(),
+      Category.find({ _id: { $in: idsFor('category') }, isActive: true })
+        .select('name imageUrl')
+        .lean(),
+    ]);
+    const targets = new Map<string, { title: string; imageUrl?: string }>([
+      ...products.map((p) => [String(p._id), { title: p.title, imageUrl: p.images[0] }] as const),
+      ...categories.map((c) => [String(c._id), { title: c.name, imageUrl: c.imageUrl }] as const),
+    ]);
+
+    const data = banners.flatMap((b) => {
+      const target = targets.get(b.linkValue ?? '');
+      if ((b.linkType === 'product' || b.linkType === 'category') && !target) return [];
+      return {
+        _id: b._id,
+        title: b.title,
+        subtitle: b.subtitle ?? '',
+        ctaLabel: b.ctaLabel,
+        imageUrl: b.imageUrl || target?.imageUrl,
+        color: b.color,
+        linkType: b.linkType,
+        linkValue: b.linkValue,
+        linkTitle: target?.title ?? b.title,
+      };
+    });
+    res.json({ success: true, data });
+  }),
+);
+
+router.get(
+  '/products/:id/reviews',
+  validate({ params: idParamSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    await assertReviewsEnabled();
+    const product = new Types.ObjectId(String(req.params.id));
+    const filter = { product, status: 'approved' as const };
+    const [reviews, [summary]] = await Promise.all([
+      Review.find(filter)
+        .populate<{ customer: { name: string } | null }>('customer', 'name')
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+      Review.aggregate<{ average: number; count: number }>([
+        { $match: filter },
+        { $group: { _id: null, average: { $avg: '$rating' }, count: { $sum: 1 } } },
+      ]),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        average: Number((summary?.average ?? 0).toFixed(1)),
+        count: summary?.count ?? 0,
+        items: reviews.map((r) => ({
+          _id: r._id,
+          rating: r.rating,
+          title: r.title,
+          body: r.body,
+          reply: r.reply,
+          // First names only: reviews are public.
+          author: r.customer?.name.trim().split(/\s+/)[0] ?? 'Customer',
+          createdAt: r.createdAt,
+        })),
+      },
+    });
+  }),
+);
+
 // Authenticated Customer Cart, Checkout & Own Orders
+router.get(
+  '/products/:id/my-review',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  validate({ params: idParamSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const productId = String(req.params.id);
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const [review, received] = await Promise.all([
+      Review.findOne({ product: productId, customer: customer._id }).select(
+        'rating title body status',
+      ),
+      hasReceived(customer._id.toString(), productId),
+    ]);
+    res.json({ success: true, data: { canReview: Boolean(received), review } });
+  }),
+);
+
+// One review per customer and product. Editing it sends it back for approval.
+router.put(
+  '/products/:id/my-review',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  validate({ params: idParamSchema, body: reviewSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    await assertReviewsEnabled();
+    const productId = String(req.params.id);
+    const product = await Product.findById(productId).select('title');
+    if (!product) {
+      throw ApiError.notFound('Product not found');
+    }
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    if (!(await hasReceived(customer._id.toString(), productId))) {
+      throw ApiError.forbidden('You can review a product once it has been delivered to you');
+    }
+
+    const { rating, title = '', body = '' } = req.body;
+    const review = await Review.findOneAndUpdate(
+      { product: productId, customer: customer._id },
+      { $set: { rating, title, body, status: 'pending' } },
+      { upsert: true, returnDocument: 'after', runValidators: true },
+    ).select('rating title body status');
+    notifyStaff({
+      type: 'review.created',
+      title: `${rating}-star review to check`,
+      body: `${customer.name} reviewed ${product.title}`,
+      data: { productId },
+    });
+    res.json({ success: true, data: review });
+  }),
+);
+
 router.get(
   '/cart',
   authenticate,
@@ -277,123 +417,28 @@ router.post(
       req.user!.email,
     );
 
-    const orderItems: IOrderItem[] = [];
-    const stockAdjustments: Array<{
-      productId: string;
-      sku: string;
-      qty: number;
-      previousQty: number;
-      newQty: number;
-    }> = [];
-
-    for (const cartItem of cart.items) {
-      const product = await Product.findOne({ _id: cartItem.product, status: 'active' });
-      const variant = product?.variants.find((v) => v.sku === cartItem.sku && v.isActive);
-      if (!product || !variant) {
-        throw ApiError.badRequest(`Item ${cartItem.sku} is no longer available`);
-      }
-      if (variant.stockQty < cartItem.quantity) {
-        throw ApiError.badRequest(
-          `Insufficient stock for ${variant.sku}: available ${variant.stockQty}`,
-        );
-      }
-
-      const previousQty = variant.stockQty;
-      variant.stockQty -= cartItem.quantity;
-      await product.save();
-
-      stockAdjustments.push({
-        productId: product._id.toString(),
-        sku: variant.sku,
-        qty: cartItem.quantity,
-        previousQty,
-        newQty: variant.stockQty,
-      });
-
-      orderItems.push({
-        product: product._id,
-        sku: variant.sku,
-        title: product.title,
-        variantTitle: variant.title,
-        price: variant.price,
-        quantity: cartItem.quantity,
-        subtotal: Number((variant.price * cartItem.quantity).toFixed(2)),
-        imageUrl: variant.imageUrl || product.images[0],
-      });
+    const paymentMethod = req.body.paymentMethod as PaymentMethod;
+    const store = await StoreConfig.findOne();
+    if (store && !store.featureFlags[PAYMENT_FLAGS[paymentMethod]]) {
+      throw ApiError.badRequest('This payment method is not available right now');
     }
 
-    const subtotal = Number(orderItems.reduce((sum, i) => sum + i.subtotal, 0).toFixed(2));
-    let discountTotal = 0;
-
-    if (req.body.couponCode) {
-      const evaluated = await evaluateCoupon(req.body.couponCode, subtotal);
-      discountTotal = evaluated.discountAmount;
-      evaluated.coupon.usedCount += 1;
-      await evaluated.coupon.save();
-    }
-
-    const storeConfig = await StoreConfig.findOne();
-    const taxRate = storeConfig?.taxConfig.enabled ? storeConfig.taxConfig.ratePercent : 0;
-    const taxable = Math.max(0, subtotal - discountTotal);
-    const taxTotal = storeConfig?.taxConfig.pricesIncludeTax
-      ? 0
-      : Number(((taxable * taxRate) / 100).toFixed(2));
-    const grandTotal = Number(Math.max(0, taxable + taxTotal).toFixed(2));
-
-    const orderCount = await Order.countDocuments();
-    const orderNumber = `ORD-${10001 + orderCount}`;
-
-    const order = await Order.create({
-      orderNumber,
-      customer: customer._id,
-      items: orderItems,
-      pricing: {
-        subtotal,
-        discountTotal,
-        taxTotal,
-        shippingTotal: 0,
-        grandTotal,
-      },
+    const order = await placeOrder({
+      customer,
+      lines: cart.items.map((item) => ({
+        productId: item.product.toString(),
+        sku: item.sku,
+        quantity: item.quantity,
+      })),
       shippingAddress: req.body.shippingAddress,
-      payment: {
-        method: req.body.paymentMethod,
-        status: req.body.paymentMethod === 'cod' ? 'pending' : 'paid',
-        refundedAmount: 0,
-      },
-      status: 'pending',
-      timeline: [{ status: 'pending', note: 'Order placed by customer' }],
+      paymentMethod,
+      // No gateway confirms a payment here, so staff mark it paid once the money has arrived.
+      paymentStatus: 'pending',
+      couponCode: req.body.couponCode || undefined,
+      channel: 'app',
+      actor: { id: req.user!.id, ip: req.ip },
     });
-
-    await Promise.all([
-      Cart.updateOne({ user: req.user!.id }, { $set: { items: [] } }),
-      InventoryLog.insertMany(
-        stockAdjustments.map((adj) => ({
-          product: adj.productId,
-          sku: adj.sku,
-          delta: -adj.qty,
-          previousQty: adj.previousQty,
-          newQty: adj.newQty,
-          reason: 'sale',
-          note: `Customer order ${orderNumber}`,
-          actor: req.user!.id,
-        })),
-      ),
-      Customer.updateOne(
-        { _id: customer._id },
-        {
-          $inc: { 'stats.ordersCount': 1, 'stats.totalSpent': grandTotal },
-          $set: { 'stats.lastOrderAt': new Date() },
-        },
-      ),
-      Notification.create({
-        type: 'order.created',
-        title: `New Order ${orderNumber}`,
-        body: `${customer.name} placed an order for ${grandTotal}`,
-        data: { orderId: order._id.toString(), orderNumber },
-      }),
-    ]);
-
-    emitAdminEvent('order:created', { orderNumber, orderId: order._id.toString() });
+    await Cart.updateOne({ user: req.user!.id }, { $set: { items: [] } });
 
     res.status(201).json({ success: true, data: order });
   }),
@@ -409,7 +454,9 @@ router.get(
       req.user!.name,
       req.user!.email,
     );
-    const orders = await Order.find({ customer: customer._id }).sort({ createdAt: -1 });
+    const orders = await Order.find({ customer: customer._id })
+      .select('-internalNotes')
+      .sort({ createdAt: -1 });
     res.json({ success: true, data: orders });
   }),
 );
@@ -420,16 +467,17 @@ router.post(
   authorize(PERMISSIONS.STOREFRONT_READ),
   validate({ body: validateCouponSchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const evaluated = await evaluateCoupon(req.body.code, Number(req.body.orderSubtotal));
-    res.json({
-      success: true,
-      data: {
-        code: evaluated.code,
-        type: evaluated.type,
-        discountAmount: evaluated.discountAmount,
-        freeShipping: evaluated.freeShipping,
-      },
-    });
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const evaluated = await evaluateCoupon(
+      req.body.code,
+      req.body.orderSubtotal,
+      customer._id.toString(),
+    );
+    res.json({ success: true, data: evaluated });
   }),
 );
 
@@ -534,7 +582,9 @@ router.get(
     const items = await Product.find({
       _id: { $in: customer.wishlist },
       status: 'active',
-    }).populate('categories', 'name slug');
+    })
+      .select(PUBLIC_PRODUCT_FIELDS)
+      .populate('categories', 'name slug');
     res.json({ success: true, data: items });
   }),
 );
@@ -566,7 +616,9 @@ router.post(
     const items = await Product.find({
       _id: { $in: customer.wishlist },
       status: 'active',
-    }).populate('categories', 'name slug');
+    })
+      .select(PUBLIC_PRODUCT_FIELDS)
+      .populate('categories', 'name slug');
     res.json({ success: true, data: { saved: !exists, items } });
   }),
 );

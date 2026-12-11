@@ -1,6 +1,5 @@
 import { z } from 'zod';
-
-const objectId = z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid ID');
+import { bulkIds, idParamSchema, objectId, updateSchemaOf } from '../../utils/schemas.js';
 
 export const createCategorySchema = z.object({
   name: z.string().min(2).max(100),
@@ -11,8 +10,13 @@ export const createCategorySchema = z.object({
   isActive: z.boolean().default(true),
 });
 
-export const updateCategorySchema = createCategorySchema.partial();
+export const updateCategorySchema = updateSchemaOf(createCategorySchema);
 
-export const categoryIdParamSchema = z.object({
-  id: objectId,
+export const bulkCategorySchema = z.object({
+  ids: bulkIds,
+  action: z.enum(['activate', 'deactivate', 'delete']),
 });
+
+export const reorderCategoriesSchema = z.object({ ids: z.array(objectId).min(1).max(1000) });
+
+export const categoryIdParamSchema = idParamSchema;

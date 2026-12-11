@@ -1,6 +1,11 @@
 import { Readable } from 'node:stream';
 import mongoose from 'mongoose';
-import { StorageAdapter, StorageFileStream, StoredFileMetadata } from './StorageAdapter.js';
+import {
+  StorageAdapter,
+  StorageFileStream,
+  StoredFile,
+  StoredFileMetadata,
+} from './StorageAdapter.js';
 
 export class GridFsStorageAdapter implements StorageAdapter {
   private getBucket(): mongoose.mongo.GridFSBucket {
@@ -66,6 +71,37 @@ export class GridFsStorageAdapter implements StorageAdapter {
       filename: file.filename,
       contentType,
       size: file.length,
+    };
+  }
+
+  async list(params: {
+    search?: RegExp;
+    skip: number;
+    limit: number;
+  }): Promise<{ items: StoredFile[]; total: number }> {
+    const filter = params.search ? { filename: params.search } : {};
+    const bucket = this.getBucket();
+    const [files, total] = await Promise.all([
+      bucket
+        .find(filter)
+        .sort({ uploadDate: -1 })
+        .skip(params.skip)
+        .limit(params.limit)
+        .toArray(),
+      mongoose.connection.db!.collection('media.files').countDocuments(filter),
+    ]);
+    return {
+      total,
+      items: files.map((file) => ({
+        id: file._id.toString(),
+        filename: file.filename,
+        contentType:
+          (file.metadata as { contentType?: string } | undefined)?.contentType ||
+          'application/octet-stream',
+        size: file.length,
+        url: `/api/v1/media/${file._id.toString()}`,
+        uploadedAt: file.uploadDate,
+      })),
     };
   }
 

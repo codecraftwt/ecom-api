@@ -8,6 +8,10 @@ export interface StoredFileMetadata {
   url: string;
 }
 
+export interface StoredFile extends StoredFileMetadata {
+  uploadedAt: Date;
+}
+
 export interface StorageFileStream {
   stream: Readable;
   filename: string;
@@ -23,5 +27,10 @@ export interface StorageAdapter {
     uploadedBy?: string;
   }): Promise<StoredFileMetadata>;
   getStream(id: string): Promise<StorageFileStream | null>;
+  list(params: {
+    search?: RegExp;
+    skip: number;
+    limit: number;
+  }): Promise<{ items: StoredFile[]; total: number }>;
   delete(id: string): Promise<boolean>;
 }
