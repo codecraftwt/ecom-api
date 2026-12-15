@@ -14,10 +14,15 @@ export interface ICustomerAddress {
   isDefault: boolean;
 }
 
+export const CUSTOMER_GENDERS = ['female', 'male', 'other', 'unspecified'] as const;
+export type CustomerGender = (typeof CUSTOMER_GENDERS)[number];
+
 export interface ICustomer extends Document {
   name: string;
   email: string;
   phone?: string;
+  dateOfBirth?: Date;
+  gender?: CustomerGender;
   addresses: ICustomerAddress[];
   wishlist: Types.ObjectId[];
   tags: string[];
@@ -54,6 +59,8 @@ const customerSchema = new Schema<ICustomer>(
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     phone: { type: String, trim: true },
+    dateOfBirth: { type: Date },
+    gender: { type: String, enum: CUSTOMER_GENDERS },
     addresses: { type: [addressSchema], default: [] },
     wishlist: [{ type: Schema.Types.ObjectId, ref: 'Product' }],
     tags: { type: [String], default: [] },

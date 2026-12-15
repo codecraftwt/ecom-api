@@ -7,7 +7,7 @@ import { validate } from '../../middleware/validate.js';
 import { Banner } from '../../models/Banner.js';
 import { Cart } from '../../models/Cart.js';
 import { Category } from '../../models/Category.js';
-import { Customer } from '../../models/Customer.js';
+import { CUSTOMER_GENDERS, Customer, ICustomer } from '../../models/Customer.js';
 import { Order, PaymentMethod } from '../../models/Order.js';
 import { Product } from '../../models/Product.js';
 import { Review } from '../../models/Review.js';
@@ -47,6 +47,44 @@ const checkoutSchema = z.object({
   paymentMethod: z.enum(['cod', 'razorpay']).default('cod'),
   couponCode: z.string().optional(),
 });
+
+const profileSchema = z.object({
+  name: z.string().trim().min(2, 'Name must be at least 2 characters').max(100).optional(),
+  phone: z
+    .string()
+    .trim()
+    .max(20)
+    .regex(/^\+?[0-9 ()-]{7,20}$/, 'Enter a valid mobile number')
+    .or(z.literal(''))
+    .optional(),
+  dateOfBirth: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use the format YYYY-MM-DD')
+    .refine((v) => {
+      const d = new Date(`${v}T00:00:00Z`);
+      return !Number.isNaN(d.getTime()) && d < new Date() && d.getUTCFullYear() > 1900;
+    }, 'Enter a valid date of birth')
+    .nullable()
+    .optional(),
+  gender: z.enum(CUSTOMER_GENDERS).nullable().optional(),
+});
+
+function serializeProfile(customer: ICustomer) {
+  return {
+    name: customer.name,
+    email: customer.email,
+    phone: customer.phone ?? '',
+    dateOfBirth: customer.dateOfBirth
+      ? customer.dateOfBirth.toISOString().slice(0, 10)
+      : null,
+    gender: customer.gender ?? null,
+    memberSince: customer.createdAt,
+    stats: {
+      ordersCount: customer.stats?.ordersCount ?? 0,
+      totalSpent: customer.stats?.totalSpent ?? 0,
+    },
+  };
+}
 
 const razorpayVerifySchema = z.object({
   orderId: z.string().regex(/^[0-9a-fA-F]{24}$/),
@@ -650,6 +688,49 @@ router.post(
       customer._id.toString(),
     );
     res.json({ success: true, data: evaluated });
+  }),
+);
+
+router.get(
+  '/profile',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    res.json({ success: true, data: serializeProfile(customer) });
+  }),
+);
+
+// Email stays fixed: it is the sign-in identity shared with the User record.
+router.patch(
+  '/profile',
+  authenticate,
+  authorize(PERMISSIONS.STOREFRONT_READ),
+  validate({ body: profileSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const customer = await ensureCustomerProfile(
+      req.user!.id,
+      req.user!.name,
+      req.user!.email,
+    );
+    const { name, phone, dateOfBirth, gender } = req.body as z.infer<typeof profileSchema>;
+
+    if (name !== undefined) customer.name = name;
+    if (phone !== undefined) customer.phone = phone || undefined;
+    if (dateOfBirth !== undefined) {
+      customer.dateOfBirth = dateOfBirth ? new Date(`${dateOfBirth}T00:00:00Z`) : undefined;
+    }
+    if (gender !== undefined) customer.gender = gender ?? undefined;
+    await customer.save();
+
+    if (name !== undefined) {
+      await User.updateOne({ _id: req.user!.id }, { $set: { name } });
+    }
+    res.json({ success: true, data: serializeProfile(customer) });
   }),
 );
 
