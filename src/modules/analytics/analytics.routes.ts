@@ -6,6 +6,7 @@ import { Customer } from '../../models/Customer.js';
 import { Order } from '../../models/Order.js';
 import { Product } from '../../models/Product.js';
 import { Review } from '../../models/Review.js';
+import { ACTIVE_FOR_STAFF, SupportTicket } from '../../models/SupportTicket.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { sendCsv } from '../../utils/csv.js';
@@ -197,6 +198,7 @@ router.get(
       toShip,
       paymentsDue,
       pendingReviews,
+      openTickets,
       [stock],
       expiringCoupons,
     ] = await Promise.all([
@@ -241,6 +243,7 @@ router.get(
       Order.countDocuments({ status: { $in: ['confirmed', 'processing'] } }),
       Order.countDocuments({ 'payment.status': 'pending', status: { $ne: 'cancelled' } }),
       Review.countDocuments({ status: 'pending' }),
+      SupportTicket.countDocuments({ status: { $in: ACTIVE_FOR_STAFF } }),
       Product.aggregate<{ low: number; out: number }>([
         { $match: { status: { $ne: 'archived' } } },
         { $unwind: '$variants' },
@@ -295,6 +298,7 @@ router.get(
           toShip,
           paymentsDue,
           pendingReviews,
+          openTickets,
           lowStock: stock?.low ?? 0,
           outOfStock: stock?.out ?? 0,
           expiringCoupons,

@@ -75,6 +75,9 @@ const productSchema = new Schema<IProduct>(
 );
 
 productSchema.index({ title: 'text', tags: 'text' });
+// The storefront lists active products newest first, overall and per category.
+productSchema.index({ status: 1, createdAt: -1 });
+productSchema.index({ status: 1, categories: 1, createdAt: -1 });
 productSchema.index({ 'variants.sku': 1 });
 productSchema.index({ 'variants.barcode': 1 });
 

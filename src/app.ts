@@ -1,3 +1,4 @@
+import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { Express, Request, Response } from 'express';
@@ -24,6 +25,8 @@ import { productRoutes } from './modules/products/products.routes.js';
 import { reviewRoutes } from './modules/reviews/reviews.routes.js';
 import { roleRoutes } from './modules/roles/roles.routes.js';
 import { searchRoutes } from './modules/search/search.routes.js';
+import { supportRoutes } from './modules/support/support.routes.js';
+import { supportAdminRoutes } from './modules/support/supportAdmin.routes.js';
 import { storefrontRoutes } from './modules/storefront/storefront.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
 import { razorpayWebhookRoutes } from './modules/webhooks/razorpayWebhook.routes.js';
@@ -48,6 +51,8 @@ export function createApp(): Express {
     express.raw({ type: 'application/json', limit: '2mb' }),
     razorpayWebhookRoutes,
   );
+  // JSON lists shrink to a fraction over the network; images are already compressed and skipped.
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
 
@@ -97,6 +102,8 @@ export function createApp(): Express {
   app.use('/api/v1/reviews', reviewRoutes);
   app.use('/api/v1/search', searchRoutes);
   app.use('/api/v1/storefront', storefrontRoutes);
+  app.use('/api/v1/support', supportRoutes);
+  app.use('/api/v1/support-tickets', supportAdminRoutes);
   app.use('/api/v1/users', userRoutes);
   app.use('/api/v1/roles', roleRoutes);
 

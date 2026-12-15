@@ -36,6 +36,8 @@ const DEFAULT_ROLES = [
       PERMISSIONS.BANNERS_READ,
       PERMISSIONS.BANNERS_WRITE,
       PERMISSIONS.NOTIFICATIONS_SEND,
+      PERMISSIONS.SUPPORT_READ,
+      PERMISSIONS.SUPPORT_WRITE,
       PERMISSIONS.THEME_READ,
       PERMISSIONS.ANALYTICS_READ,
     ],
@@ -64,6 +66,8 @@ const DEFAULT_ROLES = [
       PERMISSIONS.CUSTOMERS_WRITE,
       PERMISSIONS.REVIEWS_READ,
       PERMISSIONS.REVIEWS_WRITE,
+      PERMISSIONS.SUPPORT_READ,
+      PERMISSIONS.SUPPORT_WRITE,
     ],
     isSystem: true,
   },
@@ -90,6 +94,11 @@ async function seed(): Promise<void> {
       { upsert: true, returnDocument: 'after' },
     );
   }
+  // Roles seeded before the help center existed get its permissions; nothing else is changed.
+  await Role.updateMany(
+    { slug: { $in: ['store-manager', 'support-agent'] } },
+    { $addToSet: { permissions: { $each: [PERMISSIONS.SUPPORT_READ, PERMISSIONS.SUPPORT_WRITE] } } },
+  );
   console.log('Seeded default system roles');
 
   const existingConfig = await StoreConfig.findOne();

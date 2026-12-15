@@ -163,5 +163,7 @@ const orderSchema = new Schema<IOrder>(
 );
 
 orderSchema.index({ createdAt: -1 });
+// A shopper's own order history, newest first.
+orderSchema.index({ customer: 1, createdAt: -1 });
 
 export const Order = mongoose.model<IOrder>('Order', orderSchema);

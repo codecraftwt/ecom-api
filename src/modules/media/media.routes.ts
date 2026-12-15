@@ -8,6 +8,11 @@ import { Product } from '../../models/Product.js';
 import { StoreTheme } from '../../models/StoreTheme.js';
 import { recordAudit } from '../../services/audit.js';
 import { storageService } from '../../services/storage/GridFsStorageAdapter.js';
+import {
+  deleteImageVariants,
+  getImageVariant,
+  pickVariantWidth,
+} from '../../services/storage/imageVariants.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getPagination, paginationMeta, queryString, searchRegex } from '../../utils/query.js';
@@ -120,6 +125,23 @@ router.get(
   '/:id',
   asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
+    // `?w=320` asks for a copy about that wide; cards in the app never need the full upload.
+    const width = pickVariantWidth(Number(req.query.w));
+    if (width) {
+      const variant = await getImageVariant(id, width).catch((err) => {
+        console.error(`Could not resize media ${id}:`, err);
+        return null;
+      });
+      if (variant) {
+        res.setHeader('Content-Type', variant.contentType);
+        res.setHeader('Content-Length', String(variant.size));
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        variant.stream.pipe(res);
+        return;
+      }
+      // Pictures that can't be resized (GIF, SVG, icons) fall through to the original.
+    }
+
     const file = await storageService.getStream(id);
     if (!file) {
       throw ApiError.notFound('Media file not found');
@@ -147,6 +169,9 @@ router.delete(
     if (!deleted) {
       throw ApiError.notFound('Media file not found');
     }
+    void deleteImageVariants(id).catch((err) =>
+      console.error(`Could not remove resized copies of ${id}:`, err),
+    );
 
     recordAudit({
       actorId: req.user!.id,

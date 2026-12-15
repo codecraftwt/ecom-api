@@ -27,3 +27,22 @@ export async function setCustomerActive(customer: ICustomer, isActive: boolean):
   await User.updateOne({ _id: login._id }, { $set: { isActive } });
   if (!isActive) await revokeSessions(login._id.toString());
 }
+
+/** The shopper's customer record, created on first use and linked to their login. */
+export async function ensureCustomerProfile(userId: string, name: string, email: string) {
+  const user = await User.findById(userId);
+  if (user?.customerProfile) {
+    const existing = await Customer.findById(user.customerProfile);
+    if (existing) return existing;
+  }
+
+  let customer = await Customer.findOne({ email: email.toLowerCase() });
+  if (!customer) {
+    customer = await Customer.create({ name, email: email.toLowerCase(), isActive: true });
+  }
+  if (user) {
+    user.customerProfile = customer._id;
+    await user.save();
+  }
+  return customer;
+}

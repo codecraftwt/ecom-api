@@ -8,11 +8,12 @@ import { Banner } from '../../models/Banner.js';
 import { Cart } from '../../models/Cart.js';
 import { Category } from '../../models/Category.js';
 import { CUSTOMER_GENDERS, Customer, ICustomer } from '../../models/Customer.js';
-import { Order, PaymentMethod } from '../../models/Order.js';
+import { Order, OrderStatus, PaymentMethod } from '../../models/Order.js';
 import { Product } from '../../models/Product.js';
 import { Review } from '../../models/Review.js';
 import { StoreConfig } from '../../models/StoreConfig.js';
 import { User } from '../../models/User.js';
+import { ensureCustomerProfile } from '../../services/accounts.js';
 import { evaluateCoupon } from '../../services/coupons.js';
 import { notifyStaff } from '../../services/notify.js';
 import { placeOrder } from '../../services/orders.js';
@@ -23,7 +24,9 @@ import {
 } from '../../services/razorpay.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
-import { idParamSchema } from '../../utils/schemas.js';
+import { paginationMeta } from '../../utils/query.js';
+import { idParamSchema, objectId } from '../../utils/schemas.js';
+import { CATALOG_SORTS, findCatalogPage, findCatalogStats } from './catalogQuery.js';
 
 const router = Router();
 
@@ -146,24 +149,6 @@ function hasReceived(customerId: string, productId: string) {
   });
 }
 
-async function ensureCustomerProfile(userId: string, name: string, email: string) {
-  const user = await User.findById(userId);
-  if (user?.customerProfile) {
-    const existing = await Customer.findById(user.customerProfile);
-    if (existing) return existing;
-  }
-
-  let customer = await Customer.findOne({ email: email.toLowerCase() });
-  if (!customer) {
-    customer = await Customer.create({ name, email: email.toLowerCase(), isActive: true });
-  }
-  if (user) {
-    user.customerProfile = customer._id;
-    await user.save();
-  }
-  return customer;
-}
-
 async function hydrateCart(userId: string) {
   const cart = await Cart.findOne({ user: userId });
   if (!cart || cart.items.length === 0) {
@@ -209,26 +194,59 @@ router.get(
   }),
 );
 
+const catalogQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(10000).default(1),
+  limit: z.coerce.number().int().min(1).max(60).default(24),
+  q: z.string().trim().max(100).optional(),
+  categoryId: objectId.optional(),
+  /** Comma-separated product IDs, e.g. a wishlist being refreshed. */
+  ids: z
+    .string()
+    .optional()
+    .transform((v) => (v ? v.split(',').filter(Boolean) : undefined))
+    .pipe(z.array(objectId).max(100).optional()),
+  sort: z.enum(CATALOG_SORTS).default('newest'),
+  minPrice: z.coerce.number().min(0).optional(),
+  maxPrice: z.coerce.number().min(0).optional(),
+  minDiscount: z.coerce.number().int().min(0).max(100).optional(),
+  inStock: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
+  stats: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
+});
+
+// Paged so a catalogue of any size loads a screenful at a time.
 router.get(
   '/products',
+  validate({ query: catalogQuerySchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : '';
-
-    const filter: Record<string, unknown> = { status: 'active' };
-    if (categoryId) filter.categories = categoryId;
-    if (q) {
-      const regex = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [{ title: regex }, { tags: regex }];
-    }
-
-    const items = await Product.find(filter)
-      .select(PUBLIC_PRODUCT_FIELDS)
-      .populate('categories', 'name slug')
-      .sort({ createdAt: -1 })
-      .limit(50);
-
-    res.json({ success: true, data: { items } });
+    const raw = req.query as unknown as z.infer<typeof catalogQuerySchema>;
+    const query = {
+      ...raw,
+      q: raw.q || undefined,
+      // A list of IDs is returned whole, so the page size follows it.
+      limit: raw.ids ? raw.ids.length || 1 : raw.limit,
+      page: raw.ids ? 1 : raw.page,
+    };
+    const [{ items, total }, stats] = await Promise.all([
+      findCatalogPage(query),
+      raw.stats && query.page === 1 ? findCatalogStats(query) : Promise.resolve(undefined),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        items,
+        pagination: {
+          ...paginationMeta(query.page, query.limit, total),
+          hasMore: query.page * query.limit < total,
+        },
+        ...(stats ? { stats } : {}),
+      },
+    });
   }),
 );
 
@@ -654,20 +672,54 @@ router.post(
   }),
 );
 
+const CLOSED_STATUSES: OrderStatus[] = ['delivered', 'cancelled', 'refunded'];
+
+const ordersQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(10000).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  status: z.enum(['all', 'open', 'closed']).default('all'),
+});
+
+// Paged: a loyal shopper's history can run to hundreds of orders.
 router.get(
   '/orders',
   authenticate,
   authorize(PERMISSIONS.ORDERS_OWN),
+  validate({ query: ordersQuerySchema }),
   asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit, status } = req.query as unknown as z.infer<typeof ordersQuerySchema>;
     const customer = await ensureCustomerProfile(
       req.user!.id,
       req.user!.name,
       req.user!.email,
     );
-    const orders = await Order.find({ customer: customer._id })
-      .select('-internalNotes')
-      .sort({ createdAt: -1 });
-    res.json({ success: true, data: orders });
+    const mine = { customer: customer._id };
+    const filter =
+      status === 'open'
+        ? { ...mine, status: { $nin: CLOSED_STATUSES } }
+        : status === 'closed'
+          ? { ...mine, status: { $in: CLOSED_STATUSES } }
+          : mine;
+
+    const [items, total, all, closed] = await Promise.all([
+      Order.find(filter)
+        .select('-internalNotes')
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Order.countDocuments(filter),
+      Order.countDocuments(mine),
+      Order.countDocuments({ ...mine, status: { $in: CLOSED_STATUSES } }),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        items,
+        pagination: { ...paginationMeta(page, limit, total), hasMore: page * limit < total },
+        counts: { all, open: all - closed, closed },
+      },
+    });
   }),
 );
 

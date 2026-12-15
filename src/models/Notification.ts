@@ -5,6 +5,9 @@ export const NOTIFICATION_TYPES = [
   'order.refunded',
   'stock.low',
   'review.created',
+  'support.created',
+  'support.message',
+  'support.reply',
   'message',
   'system',
 ] as const;

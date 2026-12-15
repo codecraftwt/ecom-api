@@ -15,6 +15,8 @@ export const PERMISSIONS = {
   BANNERS_READ: 'banners:read',
   BANNERS_WRITE: 'banners:write',
   NOTIFICATIONS_SEND: 'notifications:send',
+  SUPPORT_READ: 'support:read',
+  SUPPORT_WRITE: 'support:write',
   THEME_READ: 'theme:read',
   THEME_WRITE: 'theme:write',
   SETTINGS_READ: 'settings:read',
