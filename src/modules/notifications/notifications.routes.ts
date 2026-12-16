@@ -1,6 +1,6 @@
 import { Request, Response, Router } from 'express';
 import { z } from 'zod';
-import { isStaffRole, PERMISSIONS } from '../../constants/permissions.js';
+import { hiddenNotificationTypes, isStaffRole, PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize, requireStaff } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { Customer } from '../../models/Customer.js';
@@ -28,7 +28,10 @@ type Segment = z.infer<typeof broadcastSchema>['segment'];
 /** Staff share one feed. Customers only see messages sent to them. */
 async function visibleTo(req: Request): Promise<Record<string, unknown>> {
   const user = req.user!;
-  if (isStaffRole(user.role.permissions)) return { audience: { $ne: 'customers' } };
+  if (isStaffRole(user.role.permissions)) {
+    const hidden = hiddenNotificationTypes(user.role.permissions);
+    return { audience: { $ne: 'customers' }, ...(hidden.length ? { type: { $nin: hidden } } : {}) };
+  }
   const account = await User.findById(user.id).select('createdAt').lean();
   return {
     audience: 'customers',
@@ -66,7 +69,8 @@ router.get(
     const visible = await visibleTo(req);
     const filter: Record<string, unknown> = { ...visible };
     const types = queryList(req, 'type', NOTIFICATION_TYPES);
-    if (types.length) filter.type = { $in: types };
+    // Kept alongside the types this person may not see, never in place of them.
+    if (types.length) filter.type = { ...(filter.type as object | undefined), $in: types };
     if (queryBoolean(req, 'unread')) filter.readBy = { $ne: userId };
 
     const [docs, total, unreadCount] = await Promise.all([

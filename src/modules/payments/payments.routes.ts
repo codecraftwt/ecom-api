@@ -1,6 +1,6 @@
 import { Request, Response, Router } from 'express';
 import { z } from 'zod';
-import { emitAdminEvent } from '../../config/socket.js';
+import { emitOrderEvent } from '../../config/socket.js';
 import { PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
@@ -73,7 +73,7 @@ async function setPayment(
     summary: `Payment for ${order.orderNumber}: ${order.payment.status} -> ${change.status}`,
     ip: actor.ip,
   });
-  emitAdminEvent('order:updated', { orderId: id, status: order.status });
+  emitOrderEvent('order:updated', { orderId: id, status: order.status });
   return updated;
 }
 

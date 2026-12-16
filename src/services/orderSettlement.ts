@@ -1,4 +1,4 @@
-import { emitAdminEvent } from '../config/socket.js';
+import { emitOrderEvent } from '../config/socket.js';
 import { Cart } from '../models/Cart.js';
 import { Notification } from '../models/Notification.js';
 import { IOrder, Order } from '../models/Order.js';
@@ -64,7 +64,7 @@ export async function finalizePaidOrder(
     }),
   ]);
 
-  emitAdminEvent('order:updated', {
+  emitOrderEvent('order:updated', {
     orderId: updated._id.toString(),
     status: updated.status,
   });
@@ -101,7 +101,7 @@ export async function markOrderPaymentFailed(
     },
   );
 
-  emitAdminEvent('order:updated', {
+  emitOrderEvent('order:updated', {
     orderId: order._id.toString(),
     status: cancelled.status,
   });

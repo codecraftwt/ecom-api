@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import { Request, Response, Router } from 'express';
 import { canGrant, isStaffRole, PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
+import { endSessions, syncAccess } from '../../config/socket.js';
 import { validate } from '../../middleware/validate.js';
 import { IRole, Role } from '../../models/Role.js';
 import { User } from '../../models/User.js';
@@ -128,6 +129,9 @@ router.patch(
       { returnDocument: 'after' },
     ).populate('role', 'name slug permissions');
     if (password || isActive === false) await revokeSessions(id);
+    // Open browsers pick up the new access now rather than at their next reload.
+    if (password) void endSessions(id);
+    else if (roleId !== undefined || isActive !== undefined) void syncAccess([id]);
 
     recordAudit({
       actorId: req.user!.id,
@@ -148,6 +152,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const user = await findManageableUser(req);
     await revokeSessions(user._id.toString());
+    void endSessions(user._id.toString());
     recordAudit({
       actorId: req.user!.id,
       action: 'user.signed_out',
@@ -171,6 +176,7 @@ router.delete(
     }
     await revokeSessions(user._id.toString());
     await User.deleteOne({ _id: user._id });
+    void endSessions(user._id.toString());
     recordAudit({
       actorId: req.user!.id,
       action: 'user.deleted',

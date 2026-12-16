@@ -1,5 +1,5 @@
 import { Request, Response, Router } from 'express';
-import { emitAdminEvent } from '../../config/socket.js';
+import { emitOrderEvent } from '../../config/socket.js';
 import { Order } from '../../models/Order.js';
 import {
   finalizePaidOrder,
@@ -88,7 +88,7 @@ router.post(
           createdAt: new Date(),
         });
         await order.save();
-        emitAdminEvent('order:updated', {
+        emitOrderEvent('order:updated', {
           orderId: order._id.toString(),
           status: order.status,
         });

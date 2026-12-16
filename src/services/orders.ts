@@ -1,4 +1,4 @@
-import { emitAdminEvent } from '../config/socket.js';
+import { emitOrderEvent } from '../config/socket.js';
 import { Customer, ICustomer } from '../models/Customer.js';
 import {
   IOrder,
@@ -202,7 +202,7 @@ export async function placeOrder(params: {
     body: `${customer.name} placed an order for ${store?.currencySymbol ?? ''}${grandTotal}`,
     data: { orderId: order._id.toString(), orderNumber: order.orderNumber },
   });
-  emitAdminEvent('order:created', {
+  emitOrderEvent('order:created', {
     orderNumber: order.orderNumber,
     orderId: order._id.toString(),
   });
@@ -278,7 +278,7 @@ export async function changeOrderStatus(
     summary: `Order ${order.orderNumber} status -> ${status}`,
     ip: actor.ip,
   });
-  emitAdminEvent('order:updated', { orderId: order._id.toString(), status });
+  emitOrderEvent('order:updated', { orderId: order._id.toString(), status });
   return updated;
 }
 
@@ -358,6 +358,6 @@ export async function refundOrder(
     body: `Refunded ${refund.amount}`,
     data: { orderId: order._id.toString(), orderNumber: order.orderNumber },
   });
-  emitAdminEvent('order:updated', { orderId: order._id.toString(), status });
+  emitOrderEvent('order:updated', { orderId: order._id.toString(), status });
   return updated;
 }

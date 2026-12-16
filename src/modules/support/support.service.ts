@@ -76,7 +76,7 @@ export function notifyCustomer(ticket: ISupportTicket, title: string, body: stri
 
 /** Lets open admin screens refresh the list and the conversation. */
 export function announceTicketChange(ticket: ISupportTicket): void {
-  emitAdminEvent('support:updated', { ticketId: ticket._id.toString() });
+  emitAdminEvent('support:updated', { ticketId: ticket._id.toString() }, 'support:read');
 }
 
 /** Staff who can answer requests, for the "assigned to" picker. */

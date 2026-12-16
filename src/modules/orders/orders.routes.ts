@@ -1,5 +1,5 @@
 import { Request, Response, Router } from 'express';
-import { emitAdminEvent } from '../../config/socket.js';
+import { emitOrderEvent } from '../../config/socket.js';
 import { PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
@@ -204,7 +204,7 @@ router.patch(
       summary: `Edited ${Object.keys(req.body).join(', ')} on order ${order.orderNumber}`,
       ip: req.ip,
     });
-    emitAdminEvent('order:updated', { orderId: order._id.toString(), status: order.status });
+    emitOrderEvent('order:updated', { orderId: order._id.toString(), status: order.status });
 
     const populated = await order.populate('customer', 'name email phone');
     res.json({ success: true, data: populated });

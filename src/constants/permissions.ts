@@ -51,3 +51,27 @@ export function isStaffRole(permissions: string[]): boolean {
 export function canGrant(own: string[], granted: string[]): boolean {
   return own.includes('*') || granted.every((p) => own.includes(p));
 }
+
+export function hasPermission(own: string[], permission: string): boolean {
+  return own.includes('*') || own.includes(permission);
+}
+
+/**
+ * Staff alerts are only shown to people who can open what they point at: a support agent has no
+ * use for new-order alerts carrying customer names and totals. Types not listed go to all staff.
+ */
+export const NOTIFICATION_PERMISSION: Readonly<Record<string, Permission>> = {
+  'order.created': PERMISSIONS.ORDERS_READ,
+  'order.refunded': PERMISSIONS.ORDERS_READ,
+  'stock.low': PERMISSIONS.PRODUCTS_READ,
+  'review.created': PERMISSIONS.REVIEWS_READ,
+  'support.created': PERMISSIONS.SUPPORT_READ,
+  'support.message': PERMISSIONS.SUPPORT_READ,
+};
+
+/** Notification types a staff member must not see. */
+export function hiddenNotificationTypes(own: string[]): string[] {
+  return Object.entries(NOTIFICATION_PERMISSION)
+    .filter(([, permission]) => !hasPermission(own, permission))
+    .map(([type]) => type);
+}

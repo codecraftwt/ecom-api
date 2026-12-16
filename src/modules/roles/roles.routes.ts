@@ -1,5 +1,6 @@
 import { Request, Response, Router } from 'express';
-import { ALL_PERMISSIONS, canGrant, PERMISSIONS } from '../../constants/permissions.js';
+import { syncAccess } from '../../config/socket.js';
+import { ALL_PERMISSIONS, canGrant, isStaffRole, PERMISSIONS } from '../../constants/permissions.js';
 import { authenticate, authorize } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { Role } from '../../models/Role.js';
@@ -10,6 +11,13 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { createRoleSchema, roleIdParamSchema, updateRoleSchema } from './roles.schema.js';
 
 const router = Router();
+
+/** A role only makes sense here if it opens at least part of the admin panel. */
+function assertStaffAccess(permissions: string[]): void {
+  if (!isStaffRole(permissions)) {
+    throw ApiError.badRequest('Give the role access to at least one part of the admin panel');
+  }
+}
 
 function assertCanGrant(req: Request, permissions: string[]): void {
   if (!canGrant(req.user!.role.permissions, permissions)) {
@@ -55,6 +63,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const { name, description, permissions } = req.body;
     assertCanGrant(req, permissions);
+    assertStaffAccess(permissions);
     const slug = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-');
     const existing = await Role.findOne({ slug });
     if (existing) {
@@ -85,6 +94,13 @@ router.patch(
     }
 
     assertCanGrant(req, role.permissions);
+    const changesAccess =
+      req.body.permissions !== undefined &&
+      [...req.body.permissions].sort().join() !== [...role.permissions].sort().join();
+    if (changesAccess && role._id.toString() === req.user!.role.id) {
+      // One wrong click could lock the only admin out of this very page.
+      throw ApiError.badRequest("You can't change the access of your own role. Ask another admin.");
+    }
     if (req.body.permissions) {
       assertCanGrant(req, req.body.permissions);
       // Every shopper has this role, so a staff permission here would go to all of them.
@@ -95,18 +111,32 @@ router.patch(
     if (role.slug === 'super-admin' && req.body.permissions && !req.body.permissions.includes('*')) {
       throw ApiError.badRequest('Super Admin role must retain wildcard "*" permission');
     }
+    if (req.body.permissions && role.slug !== 'customer') assertStaffAccess(req.body.permissions);
 
     if (req.body.name !== undefined) role.name = req.body.name;
     if (req.body.description !== undefined) role.description = req.body.description;
+    const before = role.permissions;
     if (req.body.permissions !== undefined) role.permissions = req.body.permissions;
+    const added = role.permissions.filter((p) => !before.includes(p));
+    const removed = before.filter((p) => !role.permissions.includes(p));
     await role.save();
+    if (changesAccess) {
+      const members = await User.find({ role: role._id }).select('_id').lean();
+      void syncAccess(members.map((m) => m._id.toString()));
+    }
 
     recordAudit({
       actorId: req.user!.id,
       action: 'role.updated',
       resource: 'role',
       resourceId: role._id.toString(),
-      summary: `Updated role "${role.name}" (${Object.keys(req.body).join(', ')})`,
+      summary: [
+        `Updated role "${role.name}"`,
+        added.length ? `added ${added.join(', ')}` : '',
+        removed.length ? `removed ${removed.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('; '),
       ip: req.ip,
     });
     res.json({ success: true, data: role });
