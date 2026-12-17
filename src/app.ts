@@ -35,8 +35,14 @@ export function createApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
 
+  const applyHelmet = (
+    typeof helmet === 'function'
+      ? helmet
+      : (helmet as unknown as { default: (opts?: Record<string, unknown>) => express.RequestHandler }).default
+  ) as (opts?: Record<string, unknown>) => express.RequestHandler;
+
   app.use(
-    helmet({
+    applyHelmet({
       crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
@@ -57,7 +63,13 @@ export function createApp(): Express {
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
 
-  const authLimiter = rateLimit({
+  const applyRateLimit = (
+    typeof rateLimit === 'function'
+      ? rateLimit
+      : (rateLimit as unknown as { default: (opts?: Record<string, unknown>) => express.RequestHandler }).default
+  ) as (opts?: Record<string, unknown>) => express.RequestHandler;
+
+  const authLimiter = applyRateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
     standardHeaders: true,
