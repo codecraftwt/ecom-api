@@ -4,7 +4,7 @@ import cors from 'cors';
 import express, { Express, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import { getDbStatus } from './config/db.js';
+import { connectDB, getDbStatus } from './config/db.js';
 import { env } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { analyticsRoutes } from './modules/analytics/analytics.routes.js';
@@ -62,6 +62,17 @@ export function createApp(): Express {
   app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
+
+  if (process.env.VERCEL) {
+    app.use(async (_req, _res, next) => {
+      try {
+        await connectDB();
+        next();
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
 
   const applyRateLimit = (
     typeof rateLimit === 'function'
@@ -125,3 +136,6 @@ export function createApp(): Express {
 
   return app;
 }
+
+const app = createApp();
+export default app;
